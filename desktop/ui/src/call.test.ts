@@ -7,6 +7,8 @@ interface FakeTrack { kind: string; source: string; attach: () => HTMLAudioEleme
 interface FakePub { source: string; kind: string; track: FakeTrack | undefined; isMuted: boolean; isSubscribed: boolean }
 
 let gainNodes: { gain: { value: number } }[] = [];
+let contexts = 0;
+let elementSources = 0;
 let lastRoom: FakeRoom;
 const shareResults: unknown[] = [];
 const setScreenShareEnabled = vi.fn();
@@ -23,6 +25,7 @@ class FakeRoom {
     unpublishTrack: vi.fn(async () => ({})),
     setCameraEnabled: vi.fn(async () => undefined),
     setScreenShareEnabled,
+    pendingPublishing: new Set<string>(["screen_share"]),
   };
   constructor() { lastRoom = this; }
   on(ev: string, fn: Handler) { this.handlers.set(ev, [...(this.handlers.get(ev) ?? []), fn]); return this; }
@@ -38,10 +41,11 @@ interface FakeParticipant { identity: string; isLocal: false; isMicrophoneEnable
 function remote(id: number, sources: ("microphone" | "screen_share_audio")[]) {
   const pubs = new Map<string, FakePub>();
   for (const source of sources) {
+    let el: HTMLAudioElement | null = null;
     const track: FakeTrack = {
       kind: "audio", source, mediaStreamTrack: { readyState: "live" },
-      attach: () => document.createElement("audio"),
-      detach: () => [],
+      attach: () => (el = document.createElement("audio")),
+      detach: () => (el ? [el] : []),
     };
     pubs.set(source, { source, kind: "audio", track, isMuted: false, isSubscribed: true });
   }
@@ -112,15 +116,18 @@ beforeEach(() => {
   localStorage.clear();
   document.body.innerHTML = "";
   gainNodes = [];
+  contexts = 0;
+  elementSources = 0;
   shareResults.length = 0;
   setScreenShareEnabled.mockReset();
   getDisplayMedia.mockReset();
   const node = () => ({ connect: (n: unknown) => n, disconnect() {} });
   vi.stubGlobal("AudioContext", class {
     state = "running"; destination = node();
+    constructor() { contexts++; }
     createGain() { const g = { ...node(), gain: { value: 1 } }; gainNodes.push(g); return g; }
     createMediaStreamSource() { return node(); }
-    createMediaElementSource() { return node(); }
+    createMediaElementSource() { elementSources++; return node(); }
     createMediaStreamDestination() { return { ...node(), stream: { getAudioTracks: () => [{}] } }; }
     createAnalyser() { return { ...node(), fftSize: 0, getFloatTimeDomainData() {} }; }
     async resume() {} async close() {}
@@ -128,7 +135,7 @@ beforeEach(() => {
   if (typeof MediaStream === "undefined") vi.stubGlobal("MediaStream", class { constructor(public t?: unknown[]) {} });
   Object.defineProperty(navigator, "mediaDevices", { value: { getDisplayMedia }, configurable: true });
 });
-afterEach(() => { vi.unstubAllGlobals(); vi.doUnmock("livekit-client"); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.doUnmock("livekit-client"); });
 
 // ─── A: per-member volume ────────────────────────────────────────────
 
@@ -234,5 +241,117 @@ describe.each([{ native: false }, { native: true }])("screen share (native sound
     expect(events).toContainEqual({ type: "capture", kind: "screen", problem });
     await call.setScreenShare(true); // and a later attempt still works
     expect(call.screen).toBe(true);
+  });
+});
+
+// ─── stuck share recovery ────────────────────────────────────────────
+
+describe("stuck screen share", () => {
+  it("a share that never settles times out at 120 s, clears LiveKit's pending mark, and the next click can succeed", async () => {
+    vi.useFakeTimers();
+    setScreenShareEnabled.mockReturnValueOnce(new Promise(() => {})).mockResolvedValueOnce(livePub());
+    const { call, events } = await load();
+    expect(lastRoom.localParticipant.pendingPublishing.has("screen_share")).toBe(true);
+    const first = call.setScreenShare(true);
+    await vi.advanceTimersByTimeAsync(119_000);
+    expect(lastRoom.localParticipant.pendingPublishing.has("screen_share")).toBe(true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await first;
+    expect(lastRoom.localParticipant.pendingPublishing.has("screen_share")).toBe(false);
+    expect(call.screen).toBe(false);
+    expect(events.some((e) => e.type === "capture" && e.kind === "screen")).toBe(true);
+    await call.setScreenShare(true);
+    expect(setScreenShareEnabled).toHaveBeenCalledTimes(2);
+    expect(call.screen).toBe(true);
+  });
+
+  it("an undefined result, then a retry that succeeds", async () => {
+    setScreenShareEnabled.mockResolvedValueOnce(undefined).mockResolvedValueOnce(livePub());
+    const { call, events } = await load();
+    await call.setScreenShare(true);
+    expect(call.screen).toBe(false);
+    expect(events).toContainEqual({ type: "capture", kind: "screen", problem: "failed" });
+    await call.setScreenShare(true);
+    expect(call.screen).toBe(true);
+  });
+
+  it("a share that settles in time does not leave a timer behind", async () => {
+    vi.useFakeTimers();
+    setScreenShareEnabled.mockResolvedValue(livePub());
+    const { call } = await load();
+    await call.setScreenShare(true);
+    expect(vi.getTimerCount()).toBeLessThanOrEqual(1); // the call's own token refresh only
+    await vi.advanceTimersByTimeAsync(130_000);
+    expect(call.screen).toBe(true);
+  });
+});
+
+// ─── volume, more cases ──────────────────────────────────────────────
+
+describe("per-member volume, edge cases", () => {
+  it("150 -> 80 -> 150 reuses one gain chain and one audio context", async () => {
+    const { setMemberVolume } = await load();
+    const base = contexts;
+    subscribe(remote(7, ["microphone", "screen_share_audio"]));
+    setMemberVolume(7, 150);
+    const ctxAfterBoost = contexts;
+    const gainsAfterBoost = gainNodes.length;
+    expect(ctxAfterBoost - base).toBeLessThanOrEqual(1);
+    expect(gainsAfterBoost).toBe(2); // one per track
+    setMemberVolume(7, 80);
+    expect(effective()).toContain(0.8);
+    setMemberVolume(7, 150);
+    setMemberVolume(7, 120);
+    setMemberVolume(7, 150);
+    expect(contexts).toBe(ctxAfterBoost);
+    expect(gainNodes.length).toBe(gainsAfterBoost);
+    expect(elementSources).toBe(2); // an element can only be a source once
+    expect(levels().filter((v) => v === 1.5).length).toBe(2);
+  });
+
+  it("one member's change leaves others untouched", async () => {
+    const { setMemberVolume } = await load();
+    subscribe(remote(7, ["microphone"]));
+    subscribe(remote(8, ["microphone"]));
+    const [a, b] = [...document.querySelectorAll("#call-audio audio")] as HTMLAudioElement[];
+    setMemberVolume(7, 40);
+    expect(a.volume).toBe(0.4);
+    expect(b.volume).toBe(1);
+    expect(gainNodes.length).toBe(0);
+  });
+
+  it("a member who leaves and rejoins gets their saved value", async () => {
+    const { setMemberVolume } = await load();
+    const p = remote(7, ["microphone"]);
+    subscribe(p);
+    setMemberVolume(7, 150);
+    for (const pub of p.trackPublications.values()) lastRoom.emit("trackUnsubscribed", pub.track, pub, p);
+    lastRoom.remoteParticipants.delete("7");
+    expect(document.querySelectorAll("#call-audio audio").length).toBe(0);
+    gainNodes = [];
+    subscribe(remote(7, ["microphone"]));
+    expect(levels()).toContain(1.5);
+    expect(localStorage.getItem("treehouse.memberVolume.7")).toBe("150");
+  });
+
+  it("deafen on and off with a boosted member keeps their level", async () => {
+    const { call, setMemberVolume } = await load();
+    subscribe(remote(7, ["microphone"]));
+    setMemberVolume(7, 200);
+    await call.setDeafened(true);
+    const el = document.querySelector("#call-audio audio") as HTMLAudioElement;
+    expect(el.muted).toBe(true);
+    await call.setDeafened(false);
+    expect(el.muted).toBe(false);
+    expect(levels()).toContain(2);
+    expect(gainNodes.length).toBe(1);
+  });
+
+  it("a boosted member who is deafened stays muted when their volume changes", async () => {
+    const { call, setMemberVolume } = await load();
+    subscribe(remote(7, ["microphone"]));
+    await call.setDeafened(true);
+    setMemberVolume(7, 180);
+    expect((document.querySelector("#call-audio audio") as HTMLAudioElement).muted).toBe(true);
   });
 });
