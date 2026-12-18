@@ -26,23 +26,68 @@ pub const CHUNK_FRAMES: usize = SAMPLE_RATE / 50;
 /// Bytes in each chunk: stereo, 16 bits per sample.
 pub const CHUNK_BYTES: usize = CHUNK_FRAMES * 2 * 2;
 
-/// The running capture, if any. One at a time.
+/// The running capture, if any, tagged with the id `start` returned. One at a
+/// time. Ids only go up and are never 0, so a late stop for an earlier capture
+/// can't end a newer one.
+#[derive(Debug)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct Slot<T> {
+    current: Option<(u64, T)>,
+    last: u64,
+}
+
+impl<T> Default for Slot<T> {
+    fn default() -> Self {
+        Self {
+            current: None,
+            last: 0,
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl<T> Slot<T> {
+    /// Remove whatever is running (a new capture replaces it).
+    pub fn take(&mut self) -> Option<T> {
+        self.current.take().map(|(_, t)| t)
+    }
+
+    /// Put a new capture in and return its id.
+    pub fn put(&mut self, value: T) -> u64 {
+        self.last += 1;
+        self.current = Some((self.last, value));
+        self.last
+    }
+
+    /// Remove the capture only if `id` is the current one.
+    pub fn take_if(&mut self, id: u64) -> Option<T> {
+        if self.current.as_ref().is_some_and(|(cur, _)| *cur == id) {
+            self.take()
+        } else {
+            None
+        }
+    }
+}
+
+/// The running capture, if any.
 #[derive(Default)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub struct SystemAudio(Mutex<Option<imp::Capture>>);
+pub struct SystemAudio(Mutex<Slot<imp::Capture>>);
 
-/// Start sending the computer's sound to `channel`. Replaces a capture already running.
+/// Start sending the computer's sound to `channel`. Replaces a capture already
+/// running. Returns the id of the new capture, to pass to `system_audio_stop`.
 #[tauri::command]
-pub async fn system_audio_start(app: AppHandle, channel: Channel) -> Result<(), String> {
+pub async fn system_audio_start(app: AppHandle, channel: Channel) -> Result<u64, String> {
     tauri::async_runtime::spawn_blocking(move || imp::start(&app, channel))
         .await
         .map_err(|_| "failed".to_string())?
 }
 
-/// Stop sending the computer's sound. Does nothing when nothing is running.
+/// Stop the capture `session` (an id from `system_audio_start`). Does nothing
+/// when that capture is no longer the running one.
 #[tauri::command]
-pub async fn system_audio_stop(app: AppHandle) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || imp::stop(&app))
+pub async fn system_audio_stop(app: AppHandle, session: u64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || imp::stop(&app, session))
         .await
         .map_err(|_| "failed".to_string())
 }
@@ -111,11 +156,11 @@ mod imp {
 
     pub type Capture = ();
 
-    pub fn start(_app: &AppHandle, _channel: Channel) -> Result<(), String> {
+    pub fn start(_app: &AppHandle, _channel: Channel) -> Result<u64, String> {
         Err("unsupported".into())
     }
 
-    pub fn stop(_app: &AppHandle) {}
+    pub fn stop(_app: &AppHandle, _session: u64) {}
 }
 
 #[cfg(target_os = "macos")]
@@ -148,7 +193,7 @@ mod imp {
     use tauri::ipc::{Channel, InvokeResponseBody};
     use tauri::{AppHandle, Manager};
 
-    use super::{Framer, SAMPLE_RATE, SystemAudio};
+    use super::{Framer, SAMPLE_RATE, Slot, SystemAudio};
 
     const WAIT: Duration = Duration::from_secs(10);
 
@@ -312,15 +357,15 @@ mod imp {
         }
     }
 
-    fn state(app: &AppHandle) -> &Mutex<Option<Capture>> {
+    fn state(app: &AppHandle) -> &Mutex<Slot<Capture>> {
         &app.state::<SystemAudio>().inner().0
     }
 
-    pub fn stop(app: &AppHandle) {
+    pub fn stop(app: &AppHandle, session: u64) {
         let Ok(mut current) = state(app).lock() else {
             return;
         };
-        if let Some(capture) = current.take() {
+        if let Some(capture) = current.take_if(session) {
             shut(capture);
         }
     }
@@ -368,7 +413,7 @@ mod imp {
         }
     }
 
-    pub fn start(app: &AppHandle, channel: Channel) -> Result<(), String> {
+    pub fn start(app: &AppHandle, channel: Channel) -> Result<u64, String> {
         let at_least_13 = NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(
             NSOperatingSystemVersion {
                 majorVersion: 13,
@@ -452,10 +497,7 @@ mod imp {
                 _queue: Shared(queue),
             };
             match rx.recv_timeout(WAIT) {
-                Ok(Ok(())) => {
-                    *current = Some(capture);
-                    Ok(())
-                }
+                Ok(Ok(())) => Ok(current.put(capture)),
                 Ok(Err(code)) => {
                     capture.output.0.close();
                     Err(code)
@@ -485,6 +527,20 @@ mod tests {
             .chunks_exact(2)
             .map(|b| i16::from_le_bytes([b[0], b[1]]))
             .collect()
+    }
+
+    #[test]
+    fn stop_only_ends_its_own_capture() {
+        let mut slot = Slot::<&str>::default();
+        let one = slot.put("one");
+        let two = slot.put("two");
+        assert!(one > 0 && two > one);
+        assert_eq!(slot.take_if(one), None); // late stop of the old capture
+        assert_eq!(slot.take_if(0), None);
+        assert_eq!(slot.take_if(two), Some("two"));
+        assert_eq!(slot.take_if(two), None);
+        assert!(slot.put("three") > two); // ids never repeat, even when empty
+        assert_eq!(slot.take(), Some("three"));
     }
 
     #[test]
