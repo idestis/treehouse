@@ -65,7 +65,7 @@ register("home", (root) => {
   let deckMentions = 0;
   /** Whose screen is large when several people share. */
   let spotlight: number | null = null;
-  let problem: { kind: Capture; problem: "denied" | "missing" | "unsupported" | "failed"; sound?: boolean } | null = null;
+  let problem: { kind: Capture; problem: "denied" | "missing" | "unsupported" | "failed" | "cancelled-or-blocked"; sound?: boolean } | null = null;
   const cache = new Map<number, Message[]>();
 
   const deck = () => rooms.find((r) => r.kind === "deck");
@@ -795,8 +795,15 @@ register("home", (root) => {
       h("div", { class: "tile-bar" })));
     // Click or right-click someone else's tile to set how loud they are for you.
     if (!you) {
-      el.onclick = (e) => { if (!(e.target as Element).closest("button, a")) memberVolumePopover(p, e.clientX, e.clientY); };
-      el.oncontextmenu = (e) => { e.preventDefault(); memberVolumePopover(p, e.clientX, e.clientY); };
+      el.tabIndex = 0;
+      el.onclick = (e) => { if (!(e.target as Element).closest("button, a")) memberVolumePopover(p, e.clientX, e.clientY, el); };
+      el.oncontextmenu = (e) => { e.preventDefault(); memberVolumePopover(p, e.clientX, e.clientY, el); };
+      el.onkeydown = (e) => {
+        if (e.target !== el || (e.key !== "Enter" && e.key !== " ")) return;
+        e.preventDefault();
+        const r = el.getBoundingClientRect();
+        memberVolumePopover(p, r.left + r.width / 2, r.top + r.height / 2, el);
+      };
     }
     const speaking = call.roomId !== null && call.speaking.includes(m.user_id);
     el.className = `tile ${cam ? "camera" : ""} ${speaking ? "speaking" : ""} ${strip ? "small" : ""}`;
@@ -815,7 +822,7 @@ register("home", (root) => {
     return el;
   }
 
-  function memberVolumePopover(p: Person, x: number, y: number) {
+  function memberVolumePopover(p: Person, x: number, y: number, tile: HTMLElement) {
     document.querySelector(".popover")?.remove();
     const label = t("home.memberVolume.title", { name: p.display_name });
     const out = h("span", { class: "range-value" });
@@ -835,8 +842,14 @@ register("home", (root) => {
       h("div", { class: "row between" }, h("span", { class: "muted small" }, t("home.memberVolume.hint")),
         h("button", { class: "btn ghost sm", type: "button", onclick: () => { resetMemberVolume(p.id); paint(100); } }, t("home.memberVolume.reset"))));
     document.body.appendChild(pop);
-    const close = (e: MouseEvent) => { if (!pop.contains(e.target as Node)) { pop.remove(); removeEventListener("mousedown", close); } };
-    setTimeout(() => addEventListener("mousedown", close));
+    const close = (e: MouseEvent) => { if (!pop.contains(e.target as Node)) { pop.remove(); removeEventListener("mousedown", close); removeEventListener("keydown", esc); } };
+    const esc = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      pop.remove(); removeEventListener("mousedown", close); removeEventListener("keydown", esc);
+      tile.focus();
+    };
+    setTimeout(() => { addEventListener("mousedown", close); addEventListener("keydown", esc); });
+    input.focus();
   }
 
   function screenTile(v: Video, large: boolean) {
@@ -1186,6 +1199,7 @@ register("home", (root) => {
       case "tracks": case "quality": renderStage(); break;
       case "speaking": renderSpeaking(); break;
       case "capture":
+        if (e.problem === "cancelled-or-blocked") { toast(t("home.problem.screenCancelled"), "info"); break; } // a hint, not an error banner
         problem = { kind: e.kind, problem: e.problem, sound: e.sound };
         if (view.kind === "voice") renderProblem();
         else toast(problemText(problem).title, "error");

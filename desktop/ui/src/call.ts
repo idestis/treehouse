@@ -29,7 +29,7 @@ export type CallEvent =
   | { type: "quality"; poor: boolean }
   /** A device couldn't be used. `denied` means the OS or the user said no.
    *  `sound`: the screen is shared, only its sound couldn't be. */
-  | { type: "capture"; kind: Capture; problem: "denied" | "missing" | "unsupported" | "failed"; sound?: boolean }
+  | { type: "capture"; kind: Capture; problem: "denied" | "missing" | "unsupported" | "failed" | "cancelled-or-blocked"; sound?: boolean }
   /** The call ended without you pressing Leave, with a sentence for the user. */
   | { type: "ended"; message: string }
   /** The camera effect was switched off because it couldn't run (or ran too slowly) here. */
@@ -85,16 +85,40 @@ function fail(message: string): ApiError {
 /** A share that never settles (a picker that was dismissed without an answer) must not block the next one. */
 const SHARE_TIMEOUT_MS = 120_000;
 
-async function withTimeout<T>(r: Room, p: Promise<T>): Promise<T> {
+/** LiveKit keeps a "pending" mark per source and makes the next share wait on it: clear it. */
+function clearPendingShare(r: Room) {
+  (r.localParticipant as unknown as { pendingPublishing?: Set<string> }).pendingPublishing?.delete(Track.Source.ScreenShare);
+}
+
+async function withTimeout<T extends { track?: unknown } | undefined>(r: Room, p: Promise<T>): Promise<T> {
   let timer = 0;
+  let timedOut = false;
   const stuck = new Promise<never>((_, reject) => {
     timer = window.setTimeout(() => {
-      // LiveKit keeps a "pending" mark per source and waits on it for the next share: clear it.
-      (r.localParticipant as unknown as { pendingPublishing?: Set<string> }).pendingPublishing?.delete(Track.Source.ScreenShare);
+      timedOut = true;
+      clearPendingShare(r);
       reject(Object.assign(new Error("screen share timed out"), { name: "TimeoutError" }));
     }, SHARE_TIMEOUT_MS);
   });
+  // If it settles after we gave up, don't leave a share running that nobody knows about.
+  p.then((pub) => {
+    const track = pub?.track;
+    if (timedOut && track) void r.localParticipant.unpublishTrack(track as Parameters<typeof r.localParticipant.unpublishTrack>[0]).catch(() => {});
+  }, () => {});
   try { return await Promise.race([p, stuck]); } finally { clearTimeout(timer); }
+}
+
+/**
+ * Why a screen share didn't start. null = the person closed the picker: not an error.
+ * Chromium/WebView2 say "by user" (cancel) or "by system" (blocked). The macOS web view
+ * can't tell them apart, so there it is the softer "cancelled-or-blocked".
+ */
+function screenProblem(e: unknown): "denied" | "missing" | "failed" | "cancelled-or-blocked" | null {
+  const problem = captureProblem(e);
+  if (problem !== "denied" || !(e instanceof Error) || e.name !== "NotAllowedError") return problem;
+  if (/by user/i.test(e.message)) return null;
+  if (/by system/i.test(e.message)) return "denied";
+  return navigator.userAgent.includes("Mac") ? "cancelled-or-blocked" : "denied";
 }
 
 function captureProblem(e: unknown): "denied" | "missing" | "failed" {
@@ -187,6 +211,7 @@ export const call = {
   /** Join a voice room. Throws an ApiError-shaped object whose message can be shown as-is. */
   async join(id: number): Promise<void> {
     if (roomId === id && status !== "idle") return;
+    boostReady(); // inside the click, so the web view lets the volume-boost audio run
     if (room) await call.leave();
     roomId = id;
     status = "connecting";
@@ -280,6 +305,7 @@ export const call = {
       return;
     }
     const r = room;
+    if (on) clearPendingShare(r); // a share stuck "pending" must not make this click wait
     const withSound = on && prefs.screenSound(prefs.screenMode) && call.screenSoundAvailable;
     // macOS app: the sound is captured natively. The audio context is made
     // now, while the click is fresh, so the web view lets it run.
@@ -313,7 +339,8 @@ export const call = {
     } catch (e) {
       local.screen = false;
       if (on) stopScreenSound();
-      emit({ type: "capture", kind: "screen", problem: captureProblem(e) });
+      const problem = screenProblem(e);
+      if (problem) emit({ type: "capture", kind: "screen", problem });
     }
     void ctx?.close().catch(() => {});
     emit({ type: "local" });
@@ -486,6 +513,7 @@ function unpublishScreenSound(r: Room) {
 }
 
 function applyDeafen() {
+  for (const v of voices.values()) applyVolume(v);
   for (const el of audioSink.querySelectorAll("audio")) el.muted = local.deafened;
 }
 
@@ -497,20 +525,43 @@ function applyDeafen() {
 interface Voice { el: HTMLAudioElement; userId: number; gain: GainNode | null }
 const voices = new Map<HTMLAudioElement, Voice>();
 let boostCtx: AudioContext | null = null;
+let boostWake = false;
+
+/**
+ * The shared boost context, only once it is "running". A context made outside a click
+ * starts suspended and would play nothing, so until then nobody is routed into it: the
+ * click retry below (and join) wakes it, then everything is applied again.
+ */
+function boostReady(): AudioContext | null {
+  try { boostCtx ??= new AudioContext(); } catch { return null; }
+  if (boostCtx.state === "running") return boostCtx;
+  const ctx = boostCtx;
+  void ctx.resume().then(() => { if (boostCtx === ctx && ctx.state === "running") for (const v of voices.values()) applyVolume(v); }).catch(() => {});
+  if (!boostWake) {
+    boostWake = true;
+    addEventListener("pointerdown", () => { boostWake = false; boostReady(); }, { once: true });
+  }
+  return null;
+}
 
 function applyVolume(v: Voice, outputPercent = prefs.outputVolume) {
   const member = prefs.memberVolume(v.userId);
   if (!v.gain && member > 100) {
-    try {
-      boostCtx ??= new AudioContext();
-      v.gain = boostCtx.createGain();
-      boostCtx.createMediaElementSource(v.el).connect(v.gain).connect(boostCtx.destination);
-      if (boostCtx.state === "suspended") void boostCtx.resume().catch(() => {});
-      void boostSink(prefs.speaker);
-    } catch { v.gain = null; }
+    const ctx = boostReady();
+    if (ctx) {
+      try {
+        v.gain = ctx.createGain();
+        ctx.createMediaElementSource(v.el).connect(v.gain).connect(ctx.destination);
+        void boostSink(prefs.speaker);
+      } catch { v.gain = null; }
+    }
   }
-  if (v.gain) { v.gain.gain.value = member / 100; v.el.volume = outputPercent / 100; }
-  else v.el.volume = Math.min(1, memberGain(member, outputPercent));
+  v.el.muted = local.deafened;
+  if (v.gain) {
+    // Once routed, everything lives in the gain: how a web view treats the element's own volume differs.
+    v.el.volume = 1;
+    v.gain.gain.value = local.deafened ? 0 : memberGain(member, outputPercent);
+  } else v.el.volume = Math.min(1, memberGain(member, outputPercent));
 }
 
 /** The element's setSinkId no longer reaches the speakers once it feeds Web Audio: move the context instead. */
@@ -618,7 +669,7 @@ function wire(r: Room) {
     })
     .on(RoomEvent.AudioPlaybackStatusChanged, () => {
       // Sound was blocked until a click; the next click anywhere turns it on.
-      if (mine() && !r.canPlaybackAudio) addEventListener("pointerdown", () => void r.startAudio().catch(() => {}), { once: true });
+      if (mine() && !r.canPlaybackAudio) addEventListener("pointerdown", () => { void r.startAudio().catch(() => {}); boostReady(); }, { once: true });
     })
     .on(RoomEvent.MediaDevicesError, (e: Error) => {
       if (mine()) emit({ type: "capture", kind: "microphone", problem: captureProblem(e) });
@@ -701,8 +752,6 @@ async function teardown() {
   look = NO_LOOK; // effects last one call
   audioSink.replaceChildren();
   voices.clear();
-  void boostCtx?.close().catch(() => {});
-  boostCtx = null;
   emit({ type: "status" });
   emit({ type: "tracks" });
   if (r) await r.disconnect().catch(() => {});
