@@ -1,3 +1,4 @@
+import { prefs } from "./voice";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // ─── fakes ───────────────────────────────────────────────────────────
@@ -9,6 +10,9 @@ interface FakePub { source: string; kind: string; track: FakeTrack | undefined; 
 let gainNodes: { gain: { value: number } }[] = [];
 let contexts = 0;
 let elementSources = 0;
+let markWhenAsked: boolean[] = [];
+let ctxState = "running";
+let resumeWorks = true;
 let lastRoom: FakeRoom;
 const shareResults: unknown[] = [];
 const setScreenShareEnabled = vi.fn();
@@ -24,8 +28,15 @@ class FakeRoom {
     publishTrack: vi.fn(async () => ({})),
     unpublishTrack: vi.fn(async () => ({})),
     setCameraEnabled: vi.fn(async () => undefined),
-    setScreenShareEnabled,
-    pendingPublishing: new Set<string>(["screen_share"]),
+    // Like LiveKit: marks the source "pending" for the whole call; what the mark was when asked is recorded.
+    setScreenShareEnabled: (...a: unknown[]) => {
+      markWhenAsked.push(this.localParticipant.pendingPublishing.has("screen_share"));
+      this.localParticipant.pendingPublishing.add("screen_share");
+      const r = setScreenShareEnabled(...a) as Promise<unknown>;
+      void r?.then?.(() => this.localParticipant.pendingPublishing.delete("screen_share"), () => this.localParticipant.pendingPublishing.delete("screen_share"));
+      return r;
+    },
+    pendingPublishing: new Set<string>(),
   };
   constructor() { lastRoom = this; }
   on(ev: string, fn: Handler) { this.handlers.set(ev, [...(this.handlers.get(ev) ?? []), fn]); return this; }
@@ -118,19 +129,22 @@ beforeEach(() => {
   gainNodes = [];
   contexts = 0;
   elementSources = 0;
+  markWhenAsked = [];
+  ctxState = "running";
+  resumeWorks = true;
   shareResults.length = 0;
   setScreenShareEnabled.mockReset();
   getDisplayMedia.mockReset();
   const node = () => ({ connect: (n: unknown) => n, disconnect() {} });
   vi.stubGlobal("AudioContext", class {
-    state = "running"; destination = node();
+    state = ctxState; destination = node();
     constructor() { contexts++; }
     createGain() { const g = { ...node(), gain: { value: 1 } }; gainNodes.push(g); return g; }
     createMediaStreamSource() { return node(); }
     createMediaElementSource() { elementSources++; return node(); }
     createMediaStreamDestination() { return { ...node(), stream: { getAudioTracks: () => [{}] } }; }
     createAnalyser() { return { ...node(), fftSize: 0, getFloatTimeDomainData() {} }; }
-    async resume() {} async close() {}
+    async resume() { if (resumeWorks) this.state = "running"; } async close() {}
   });
   if (typeof MediaStream === "undefined") vi.stubGlobal("MediaStream", class { constructor(public t?: unknown[]) {} });
   Object.defineProperty(navigator, "mediaDevices", { value: { getDisplayMedia }, configurable: true });
@@ -229,29 +243,56 @@ describe.each([{ native: false }, { native: true }])("screen share (native sound
   });
 
   it.each([
-    ["NotAllowedError", "denied"],
-    ["NotReadableError", "failed"],
-    ["AbortError", "failed"],
-  ])("surfaces %s as a capture problem, never silently", async (name, problem) => {
-    const err = new Error("boom"); err.name = name;
+    ["NotAllowedError", "Permission denied by system", "denied", "Mozilla/5.0 (Macintosh)"],
+    ["NotAllowedError", "Permission denied by system", "denied", "Mozilla/5.0 (Windows)"],
+    ["NotAllowedError", "Permission denied", "cancelled-or-blocked", "Mozilla/5.0 (Macintosh)"],
+    ["NotAllowedError", "Permission denied", "denied", "Mozilla/5.0 (Windows)"],
+    ["SecurityError", "nope", "denied", "Mozilla/5.0 (Macintosh)"],
+    ["NotFoundError", "none", "missing", "Mozilla/5.0 (Macintosh)"],
+    ["NotReadableError", "busy", "failed", "Mozilla/5.0 (Windows)"],
+    ["AbortError", "x", "failed", "Mozilla/5.0 (Macintosh)"],
+  ])("surfaces %s (%s) as %s on %s, and the next try still works", async (name, message, problem, ua) => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(ua);
+    const err = new Error(message); err.name = name;
     setScreenShareEnabled.mockRejectedValueOnce(err).mockResolvedValueOnce(livePub());
     const { call, events } = await load({ native });
     await call.setScreenShare(true);
     expect(call.screen).toBe(false);
     expect(events).toContainEqual({ type: "capture", kind: "screen", problem });
-    await call.setScreenShare(true); // and a later attempt still works
+    await call.setScreenShare(true);
     expect(call.screen).toBe(true);
   });
-});
+
+  it("closing the picker (NotAllowedError ... by user) is not an error", async () => {
+    const err = new Error("Permission denied by user"); err.name = "NotAllowedError";
+    setScreenShareEnabled.mockRejectedValueOnce(err).mockResolvedValueOnce(livePub());
+    const { call, events } = await load({ native });
+    await call.setScreenShare(true);
+    expect(call.screen).toBe(false);
+    expect(events.filter((e) => e.type === "capture")).toEqual([]);
+    await call.setScreenShare(true);
+    expect(call.screen).toBe(true);
+  });});
 
 // ─── stuck share recovery ────────────────────────────────────────────
 
 describe("stuck screen share", () => {
-  it("a share that never settles times out at 120 s, clears LiveKit's pending mark, and the next click can succeed", async () => {
+  it("a click while a share is stuck clears the pending mark and retries right away", async () => {
+    setScreenShareEnabled.mockReturnValueOnce(new Promise(() => {})).mockResolvedValueOnce(livePub());
+    const { call } = await load();
+    void call.setScreenShare(true); // stuck, never settles
+    await Promise.resolve();
+    expect(lastRoom.localParticipant.pendingPublishing.has("screen_share")).toBe(true);
+    await call.setScreenShare(true); // no waiting for the timeout
+    expect(setScreenShareEnabled).toHaveBeenCalledTimes(2);
+    expect(markWhenAsked).toEqual([false, false]); // LiveKit saw no stale mark on the second ask
+    expect(call.screen).toBe(true);
+  });
+
+  it("backstop: with no click, 120 s clears the mark and the share fails", async () => {
     vi.useFakeTimers();
     setScreenShareEnabled.mockReturnValueOnce(new Promise(() => {})).mockResolvedValueOnce(livePub());
     const { call, events } = await load();
-    expect(lastRoom.localParticipant.pendingPublishing.has("screen_share")).toBe(true);
     const first = call.setScreenShare(true);
     await vi.advanceTimersByTimeAsync(119_000);
     expect(lastRoom.localParticipant.pendingPublishing.has("screen_share")).toBe(true);
@@ -261,8 +302,23 @@ describe("stuck screen share", () => {
     expect(call.screen).toBe(false);
     expect(events.some((e) => e.type === "capture" && e.kind === "screen")).toBe(true);
     await call.setScreenShare(true);
-    expect(setScreenShareEnabled).toHaveBeenCalledTimes(2);
     expect(call.screen).toBe(true);
+  });
+
+  it("a share that resolves after the timeout is unpublished and call.screen stays false", async () => {
+    vi.useFakeTimers();
+    let finish!: (v: unknown) => void;
+    const late = { source: "screen_share", track: { mediaStreamTrack: { readyState: "live" } } };
+    setScreenShareEnabled.mockReturnValueOnce(new Promise((r) => (finish = r)));
+    const { call } = await load();
+    const first = call.setScreenShare(true);
+    await vi.advanceTimersByTimeAsync(121_000);
+    await first;
+    expect(call.screen).toBe(false);
+    finish(late);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(lastRoom.localParticipant.unpublishTrack).toHaveBeenCalledWith(late.track);
+    expect(call.screen).toBe(false);
   });
 
   it("an undefined result, then a retry that succeeds", async () => {
@@ -353,5 +409,52 @@ describe("per-member volume, edge cases", () => {
     await call.setDeafened(true);
     setMemberVolume(7, 180);
     expect((document.querySelector("#call-audio audio") as HTMLAudioElement).muted).toBe(true);
+  });
+});
+
+// ─── boost needs a running audio context ─────────────────────────────
+
+describe("volume boost and a suspended audio context", () => {
+  it("does not route into a suspended context; falls back to el.volume <= 1; routes after a click wakes it", async () => {
+    ctxState = "suspended";
+    resumeWorks = false;
+    const { setMemberVolume } = await load();
+    subscribe(remote(7, ["microphone"]));
+    setMemberVolume(7, 150);
+    const el = document.querySelector("#call-audio audio") as HTMLAudioElement;
+    expect(elementSources).toBe(0);
+    expect(gainNodes.length).toBe(0);
+    expect(el.volume).toBeLessThanOrEqual(1);
+    resumeWorks = true;
+    window.dispatchEvent(new Event("pointerdown"));
+    await vi.waitFor(() => expect(elementSources).toBe(1));
+    expect(gainNodes.map((g) => g.gain.value)).toEqual([1.5]);
+    expect(el.volume).toBe(1);
+  });
+
+  it("join() inside a click wakes the context, so a saved boost is routed", async () => {
+    ctxState = "suspended";
+    resumeWorks = true; // a click is fresh: resume succeeds
+    localStorage.setItem("treehouse.memberVolume.7", "150");
+    await load();
+    subscribe(remote(7, ["microphone"]));
+    await vi.waitFor(() => expect(gainNodes.map((g) => g.gain.value)).toEqual([1.5]));
+  });
+
+  it("routed elements: gain = member x output with el.volume 1, and 0 while deafened", async () => {
+    const { call, setMemberVolume } = await load();
+    subscribe(remote(7, ["microphone"]));
+    setMemberVolume(7, 150);
+    prefs.outputVolume = 50; // like Settings: saved, then applied live
+    call.setOutputVolume(50);
+    const el = document.querySelector("#call-audio audio") as HTMLAudioElement;
+    expect(el.volume).toBe(1);
+    expect(gainNodes[0].gain.value).toBe(0.75);
+    await call.setDeafened(true);
+    expect(gainNodes[0].gain.value).toBe(0);
+    expect(el.muted).toBe(true);
+    await call.setDeafened(false);
+    expect(gainNodes[0].gain.value).toBe(0.75);
+    expect(el.muted).toBe(false);
   });
 });
