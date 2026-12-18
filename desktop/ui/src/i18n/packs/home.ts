@@ -194,6 +194,9 @@ export const en = {
   "home.problem.openMac": "Open System Settings",
   "home.problem.openWin": "Open Windows settings",
   "home.dismiss": "Dismiss",
+  "home.memberVolume.title": "Volume for {name}",
+  "home.memberVolume.hint": "Only you hear this change",
+  "home.memberVolume.reset": "Reset",
   "home.pttTaken": "Push to talk ({key}) is taken by another app. Pick another in Settings.",
 
   // Status menu
@@ -396,6 +399,9 @@ export const es: Pack<typeof en> = {
   "home.problem.openMac": "Abrir Ajustes del Sistema",
   "home.problem.openWin": "Abrir Configuración de Windows",
   "home.dismiss": "Descartar",
+  "home.memberVolume.title": "Volumen de {name}",
+  "home.memberVolume.hint": "Solo tú oyes este cambio",
+  "home.memberVolume.reset": "Restablecer",
   "home.pttTaken": "Otra app ya usa la tecla para hablar ({key}). Elige otra en Ajustes.",
 
   "home.whatsHappening": "¿Qué estás haciendo?",
@@ -608,6 +614,9 @@ export const uk: Pack<typeof en, UkPlural> = {
   "home.problem.openMac": "Відкрити Системні параметри",
   "home.problem.openWin": "Відкрити параметри Windows",
   "home.dismiss": "Закрити",
+  "home.memberVolume.title": "Гучність {name}",
+  "home.memberVolume.hint": "Цю зміну чуєте лише ви",
+  "home.memberVolume.reset": "Скинути",
   "home.pttTaken": "Клавіші «натисни й говори» ({key}) зайняті іншим застосунком. Вибери інші в Налаштуваннях.",
 
   "home.whatsHappening": "Що відбувається?",

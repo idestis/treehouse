@@ -12,7 +12,7 @@ import { chime, notificationsOn, setNotifications } from "../notify";
 import { playJoinSound, playSound, preloadSounds } from "../sounds";
 import { prefs } from "../voice";
 import { lookIsOn, MASKS } from "../effects/support";
-import { call, type CallEvent, type Capture, type Video } from "../call";
+import { call, resetMemberVolume, setMemberVolume, type CallEvent, type Capture, type Video } from "../call";
 import { popout } from "../popout";
 import { effectTile, maskMatches } from "../effects/picker";
 import { format as formatKey, load as loadHotkeys, matches, toAccelerator } from "../hotkeys";
@@ -793,6 +793,11 @@ register("home", (root) => {
       cam ? videoEl(cam) : personAvatar(p, 0, "huge"),
       cam && !strip && h("span", { class: "live" }, h("span", { class: "dot" }), t("home.live")),
       h("div", { class: "tile-bar" })));
+    // Click or right-click someone else's tile to set how loud they are for you.
+    if (!you) {
+      el.onclick = (e) => { if (!(e.target as Element).closest("button, a")) memberVolumePopover(p, e.clientX, e.clientY); };
+      el.oncontextmenu = (e) => { e.preventDefault(); memberVolumePopover(p, e.clientX, e.clientY); };
+    }
     const speaking = call.roomId !== null && call.speaking.includes(m.user_id);
     el.className = `tile ${cam ? "camera" : ""} ${speaking ? "speaking" : ""} ${strip ? "small" : ""}`;
     el.querySelector(".avatar.huge")?.classList.toggle("dim", m.muted);
@@ -808,6 +813,30 @@ register("home", (root) => {
         !strip && h("span", { class: `tile-ic ${m.camera ? "on" : ""}`, title: m.camera ? t("home.cameraOn") : t("home.cameraOff") }, icon(m.camera ? "video" : "videoOff", 18)));
     }
     return el;
+  }
+
+  function memberVolumePopover(p: Person, x: number, y: number) {
+    document.querySelector(".popover")?.remove();
+    const label = t("home.memberVolume.title", { name: p.display_name });
+    const out = h("span", { class: "range-value" });
+    const input = h("input", { type: "range", class: "range", min: 0, max: 200, step: 5, "aria-label": label }) as HTMLInputElement;
+    const paint = (v: number) => {
+      input.value = String(v);
+      out.textContent = `${v}%`;
+      input.setAttribute("aria-valuetext", t("settings.sound.percent", { n: v }));
+      input.style.setProperty("--fill", `${(v / 200) * 100}%`);
+    };
+    paint(prefs.memberVolume(p.id));
+    input.addEventListener("input", () => { const v = Number(input.value); paint(v); setMemberVolume(p.id, v); });
+    const pop = h("div", { class: "popover", role: "dialog", "aria-label": label, style: { left: `${Math.max(8, Math.min(x, innerWidth - 320))}px`, top: `${Math.max(8, Math.min(y, innerHeight - 170))}px` } },
+      h("div", { class: "row gap-10" }, personAvatar(p, 24), h("strong", { class: "grow ellipsis" }, label),
+        h("button", { class: "icon-btn sm", type: "button", "aria-label": t("common.close"), onclick: () => pop.remove() }, icon("close", 18))),
+      h("div", { class: "row gap-14" }, input, out),
+      h("div", { class: "row between" }, h("span", { class: "muted small" }, t("home.memberVolume.hint")),
+        h("button", { class: "btn ghost sm", type: "button", onclick: () => { resetMemberVolume(p.id); paint(100); } }, t("home.memberVolume.reset"))));
+    document.body.appendChild(pop);
+    const close = (e: MouseEvent) => { if (!pop.contains(e.target as Node)) { pop.remove(); removeEventListener("mousedown", close); } };
+    setTimeout(() => addEventListener("mousedown", close));
   }
 
   function screenTile(v: Video, large: boolean) {
