@@ -128,7 +128,7 @@ tasks:
       - cargo run -q -p treehouse-server -- setup-invite
 
   test:
-    desc: Workspace tests (integration tests use the dev Postgres) + TypeScript check
+    desc: Workspace tests (integration tests use the dev Postgres) + TypeScript check + desktop UI tests
     deps: [db]
     env:
       DATABASE_URL: "{{.DEV_DATABASE_URL}}"
@@ -136,6 +136,12 @@ tasks:
     cmds:
       - cargo test --workspace
       - npm --prefix {{.DESKTOP_DIR}} exec tsc -- --noEmit -p {{.DESKTOP_DIR}}
+      - npm --prefix {{.DESKTOP_DIR}} test
+
+  ui:test:
+    desc: Desktop UI unit tests only (vitest, no database)
+    cmds:
+      - npm --prefix {{.DESKTOP_DIR}} test
 
   fmt:
     cmds: [cargo fmt --all]
