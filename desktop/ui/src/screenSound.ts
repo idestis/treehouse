@@ -30,10 +30,12 @@ export async function startScreenSound(ctx: AudioContext, onEnded: () => void): 
   let stopped = false;
   let node: AudioWorkletNode | null = null;
   let track: MediaStreamTrack | null = null;
+  /** The native capture session; a stop only ends this one, never a newer capture. */
+  let session: number | null = null;
   const stop = () => {
     if (stopped) return;
     stopped = true;
-    void invoke("system_audio_stop").catch(() => {});
+    if (session !== null) void invoke("system_audio_stop", { session }).catch(() => {});
     node?.port.close();
     node?.disconnect();
     track?.stop();
@@ -52,8 +54,8 @@ export async function startScreenSound(ctx: AudioContext, onEnded: () => void): 
       if (m instanceof ArrayBuffer) port.postMessage(m, [m]);
       else { stop(); onEnded(); } // "stopped"
     });
-    await invoke("system_audio_start", { channel });
-    if (stopped) throw "failed";
+    session = await invoke<number>("system_audio_start", { channel });
+    if (stopped) { void invoke("system_audio_stop", { session }).catch(() => {}); throw "failed"; }
     await ctx.resume().catch(() => {});
     return { track, stop };
   } catch (e) {

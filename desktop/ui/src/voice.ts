@@ -64,4 +64,20 @@ export const prefs = {
   /** Output volume in percent (0–100) for everyone you hear. */
   get outputVolume() { return percent(OUT_GAIN_KEY); },
   set outputVolume(v: number) { write(OUT_GAIN_KEY, String(Math.round(v))); },
+  /** How loud one member is for you, in percent (0–200, default 100). Per computer, keyed by user id. */
+  memberVolume(userId: number): number {
+    const raw = read(`${MEMBER_KEY}${userId}`);
+    const n = Number(raw);
+    return raw !== "" && Number.isFinite(n) ? Math.min(200, Math.max(0, n)) : 100;
+  },
+  setMemberVolume(userId: number, percent: number) {
+    write(`${MEMBER_KEY}${userId}`, String(Math.round(Math.min(200, Math.max(0, percent)))));
+  },
+  /** Back to 100%: nothing is stored. */
+  resetMemberVolume(userId: number) { try { localStorage.removeItem(`${MEMBER_KEY}${userId}`); } catch { /* preference only */ } },
 };
+
+const MEMBER_KEY = "treehouse.memberVolume.";
+
+/** Playback gain for a member: their percentage times the global output volume, as a factor (1 = unchanged). */
+export const memberGain = (memberPercent: number, outputPercent: number) => (memberPercent / 100) * (outputPercent / 100);

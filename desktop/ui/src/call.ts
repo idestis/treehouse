@@ -11,7 +11,7 @@ import { errorText, isApiError, type ApiError } from "./api/types";
 import { t } from "./i18n";
 import { nativeScreenSound, startScreenSound, type ScreenSound, type SoundProblem } from "./screenSound";
 import { effectsSupported, lookIsOn, NO_LOOK, type EffectProblem, type Look, type Mask } from "./effects/support";
-import { AUDIO_CAPTURE, PUBLISH, prefs } from "./voice";
+import { AUDIO_CAPTURE, PUBLISH, memberGain, prefs } from "./voice";
 
 export type CallStatus = "idle" | "connecting" | "connected" | "reconnecting";
 export type Capture = "microphone" | "camera" | "screen";
@@ -80,6 +80,21 @@ const idOf = (p: Participant): number => Number(p.identity);
 
 function fail(message: string): ApiError {
   return { error: "voice", message, status: 0 };
+}
+
+/** A share that never settles (a picker that was dismissed without an answer) must not block the next one. */
+const SHARE_TIMEOUT_MS = 120_000;
+
+async function withTimeout<T>(r: Room, p: Promise<T>): Promise<T> {
+  let timer = 0;
+  const stuck = new Promise<never>((_, reject) => {
+    timer = window.setTimeout(() => {
+      // LiveKit keeps a "pending" mark per source and waits on it for the next share: clear it.
+      (r.localParticipant as unknown as { pendingPublishing?: Set<string> }).pendingPublishing?.delete(Track.Source.ScreenShare);
+      reject(Object.assign(new Error("screen share timed out"), { name: "TimeoutError" }));
+    }, SHARE_TIMEOUT_MS);
+  });
+  try { return await Promise.race([p, stuck]); } finally { clearTimeout(timer); }
 }
 
 function captureProblem(e: unknown): "denied" | "missing" | "failed" {
@@ -159,7 +174,7 @@ export const call = {
     }
   },
   setOutputVolume(percent: number) {
-    for (const el of audioSink.querySelectorAll("audio")) el.volume = percent / 100;
+    for (const entry of voices.values()) applyVolume(entry, percent);
   },
 
   on(fn: (e: CallEvent) => void): () => void {
@@ -279,24 +294,26 @@ export const call = {
       // Smooth motion (games): 1080p at 30 fps, drop resolution before frames.
       const motion = prefs.screenMode === "motion";
       const preset = motion ? ScreenSharePresets.h1080fps30 : ScreenSharePresets.h1080fps15;
-      await r.localParticipant.setScreenShareEnabled(on,
+      const pub = await withTimeout(r, r.localParticipant.setScreenShareEnabled(on,
         // Windows: getDisplayMedia carries the system sound, untouched by voice processing.
         { audio: webSound ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false } : false,
           systemAudio: webSound ? "include" : "exclude", selfBrowserSurface: "exclude", surfaceSwitching: "include",
           contentHint: motion ? "motion" : "detail", resolution: preset.resolution },
         {
+          // H.264: macOS encodes it in hardware, so sharing stays light on the CPU.
+          videoCodec: "h264",
           screenShareEncoding: { maxBitrate: motion ? 4_500_000 : 3_000_000, maxFramerate: motion ? 30 : 15 },
           degradationPreference: motion ? "maintain-framerate" : "maintain-resolution",
           ...SOUND_PUBLISH,
-        });
-      local.screen = on;
-      if (on && ctx && room === r) { void startNativeSound(r, ctx); ctx = null; }
+        }));
+      // What LiveKit actually returned decides, not what we asked for.
+      local.screen = on && !!pub && pub.track?.mediaStreamTrack.readyState !== "ended";
+      if (on && !local.screen) emit({ type: "capture", kind: "screen", problem: "failed" });
+      if (local.screen && ctx && room === r) { void startNativeSound(r, ctx); ctx = null; }
     } catch (e) {
       local.screen = false;
-      const problem = captureProblem(e);
-      // Closing the picker also says NotAllowedError; only a system refusal is worth a message.
-      const bySystem = e instanceof Error && /system/i.test(e.message);
-      if (problem !== "denied" || bySystem) emit({ type: "capture", kind: "screen", problem });
+      if (on) stopScreenSound();
+      emit({ type: "capture", kind: "screen", problem: captureProblem(e) });
     }
     void ctx?.close().catch(() => {});
     emit({ type: "local" });
@@ -308,6 +325,7 @@ export const call = {
   async useDevice(kind: "audioinput" | "audiooutput", deviceId: string): Promise<void> {
     if (kind === "audiooutput") {
       for (const el of audioSink.querySelectorAll("audio")) void setSink(el, deviceId);
+      void boostSink(deviceId);
       return;
     }
     if (!room) return;
@@ -471,6 +489,47 @@ function applyDeafen() {
   for (const el of audioSink.querySelectorAll("audio")) el.muted = local.deafened;
 }
 
+// ─── how loud each member is for you ─────────────────────────────────
+// Up to 100% is the element's own volume. Boosting past 100% needs Web Audio:
+// the element then feeds a gain node that plays to the speakers (one shared
+// audio context). Effective level = gain x element volume; deafen mutes the element.
+
+interface Voice { el: HTMLAudioElement; userId: number; gain: GainNode | null }
+const voices = new Map<HTMLAudioElement, Voice>();
+let boostCtx: AudioContext | null = null;
+
+function applyVolume(v: Voice, outputPercent = prefs.outputVolume) {
+  const member = prefs.memberVolume(v.userId);
+  if (!v.gain && member > 100) {
+    try {
+      boostCtx ??= new AudioContext();
+      v.gain = boostCtx.createGain();
+      boostCtx.createMediaElementSource(v.el).connect(v.gain).connect(boostCtx.destination);
+      if (boostCtx.state === "suspended") void boostCtx.resume().catch(() => {});
+      void boostSink(prefs.speaker);
+    } catch { v.gain = null; }
+  }
+  if (v.gain) { v.gain.gain.value = member / 100; v.el.volume = outputPercent / 100; }
+  else v.el.volume = Math.min(1, memberGain(member, outputPercent));
+}
+
+/** The element's setSinkId no longer reaches the speakers once it feeds Web Audio: move the context instead. */
+async function boostSink(deviceId: string) {
+  const ctx = boostCtx as (AudioContext & { setSinkId?: (id: string) => Promise<void> }) | null;
+  if (typeof ctx?.setSinkId === "function") await ctx.setSinkId(deviceId || "").catch(() => {});
+}
+
+/** Set how loud one member is for you (0–200%), for their mic and their screen's sound. Saved on this computer. */
+export function setMemberVolume(userId: number, percent: number) {
+  prefs.setMemberVolume(userId, percent);
+  for (const v of voices.values()) if (v.userId === userId) applyVolume(v);
+}
+
+export function resetMemberVolume(userId: number) {
+  prefs.resetMemberVolume(userId);
+  for (const v of voices.values()) if (v.userId === userId) applyVolume(v);
+}
+
 async function setSink(el: HTMLMediaElement, deviceId: string) {
   const withSink = el as HTMLMediaElement & { setSinkId?: (id: string) => Promise<void> };
   if (typeof withSink.setSinkId !== "function") return; // macOS web view: system output only
@@ -501,20 +560,22 @@ function startRefresh(id: number) {
 
 function wire(r: Room) {
   const mine = () => room === r;
-  r.on(RoomEvent.TrackSubscribed, (track: RemoteTrack) => {
+  r.on(RoomEvent.TrackSubscribed, (track: RemoteTrack, _pub: unknown, participant: RemoteParticipant) => {
     if (!mine()) return;
     // A screen share's sound changes what the stage shows ("With sound").
     if (track.source === Track.Source.ScreenShareAudio) emit({ type: "tracks" });
     if (track.kind === Track.Kind.Audio) {
       const el = track.attach() as HTMLAudioElement;
       el.muted = local.deafened;
-      el.volume = prefs.outputVolume / 100;
       void setSink(el, prefs.speaker);
       audioSink.appendChild(el);
+      const voice: Voice = { el, userId: idOf(participant), gain: null };
+      voices.set(el, voice);
+      applyVolume(voice);
     } else emit({ type: "tracks" });
   })
     .on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
-      if (track.kind === Track.Kind.Audio) track.detach().forEach((el) => el.remove());
+      if (track.kind === Track.Kind.Audio) track.detach().forEach((el) => { voices.delete(el as HTMLAudioElement); el.remove(); });
       if (track.source === Track.Source.ScreenShareAudio && mine()) emit({ type: "tracks" });
       else if (mine()) emit({ type: "tracks" });
     })
@@ -639,6 +700,9 @@ async function teardown() {
   local.screen = false;
   look = NO_LOOK; // effects last one call
   audioSink.replaceChildren();
+  voices.clear();
+  void boostCtx?.close().catch(() => {});
+  boostCtx = null;
   emit({ type: "status" });
   emit({ type: "tracks" });
   if (r) await r.disconnect().catch(() => {});
