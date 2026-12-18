@@ -175,3 +175,14 @@ The choice lasts one call: leaving a call turns effects off, and there are no ef
 - **Next, if battery is still too high:**
   - Place the sunglasses and ears from MediaPipe's much cheaper face *detector* (6 key points, about 1–2 ms) instead of the 478-point face mesh.
   - Move the models into a worker so they never hold up the interface.
+
+## 2026-12-18: Per-member volume, screen share hardening
+
+- **Per-member volume** (0–200%, default 100%) is set by each listener for themselves only, from a small popover opened by clicking or right-clicking a voice tile. It is saved per computer in localStorage as `treehouse.memberVolume.<userId>`, keyed by user id so it survives a rename, and also applies to that member's screen-share sound. Deafen still mutes everyone. The global output volume stays capped at 100%; only the per-member value can boost, through a Web Audio gain.
+- **Screen share hardening** (macOS reports of "works once, then needs a restart"):
+  - A failed share shows the real error instead of failing silently.
+  - The sharing state is set from what LiveKit actually returned, and a share stuck in "pending" recovers without a restart.
+  - Native sound capture stop/start is matched by generation, so a late stop can't end the next capture.
+  - The screen share uses H.264, so macOS encodes it in hardware.
+  - Deferred until measured: turning simulcast off, hiding your own share preview, and the overlay's decode cost.
+- **Desktop UI unit tests** use vitest and run with `task test`.

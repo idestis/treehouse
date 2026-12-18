@@ -268,7 +268,7 @@ The client is kept deliberately simple.
 ## 11. Later
 
 - Push to talk.
-- A per-person volume slider.
+- ~~A per-person volume slider.~~ Shipped: each listener sets 0–200% per member (see `docs/decisions.md`, 2026-12-18).
 - Quiet hours, so voice and posting close on school nights.
 - Screen share.
 - Phone apps from the same Tauri project.
