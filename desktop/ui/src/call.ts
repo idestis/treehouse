@@ -125,14 +125,24 @@ async function dropScreenShares(r: Room) {
   await Promise.all(screenPublications(r).map((p) => r.localParticipant.unpublishTrack(p.track as NonNullable<typeof p.track>).catch(() => {})));
 }
 
-/** A share that finished after it was cancelled or replaced: take it down, without touching the newer one. */
-function lateShare(r: Room, pub: { track?: unknown } | undefined) {
+/** The screen-sound tracks published right now. */
+function audioTracks(r: Room): Set<unknown> {
+  return new Set(screenPublications(r).filter((p) => p.source === Track.Source.ScreenShareAudio).map((p) => p.track));
+}
+
+/** Sound tracks that belong to the share that is current now (found when its own attempt finished). */
+let claimedAudio = new Set<unknown>();
+
+/**
+ * A share that finished after it was cancelled or replaced: take it down without touching the newer one.
+ * Its sound is whatever sound is published now that was not there when its attempt began (`before`)
+ * and that the current share has not claimed. Never found by source alone: that would hit the newer share's sound.
+ */
+function lateShare(r: Room, pub: { track?: unknown } | undefined, before: Set<unknown>) {
   const lp = r.localParticipant;
   const unpublish = (track: unknown) => { if (track) void lp.unpublishTrack(track as NonNullable<LocalTrackPublication["track"]>).catch(() => {}); };
   unpublish(pub?.track);
-  // The Windows sound came with it, unless a newer share has already published its own picture.
-  const current = lp.getTrackPublication(Track.Source.ScreenShare);
-  if (!current?.track || current.track === pub?.track) unpublish(lp.getTrackPublication(Track.Source.ScreenShareAudio)?.track);
+  for (const track of audioTracks(r)) if (!before.has(track) && !claimedAudio.has(track)) unpublish(track);
 }
 
 /**
@@ -343,9 +353,12 @@ export const call = {
     }
     const webSound = withSound && !nativeScreenSound;
     const current = () => gen === shareGen && room === r;
+    let before = new Set<unknown>(); // sound tracks that were already there when this attempt began
     try {
       await dropScreenShares(r); // finish this before LiveKit is asked for another
       if (!current()) return;
+      claimedAudio = new Set();
+      before = audioTracks(r);
       // Sharp text (default): full 1080p, fewer frames, keep resolution when the network is tight.
       // Smooth motion (games): 1080p at 30 fps, drop resolution before frames.
       const motion = prefs.screenMode === "motion";
@@ -361,10 +374,11 @@ export const call = {
           screenShareEncoding: { maxBitrate: motion ? 4_500_000 : 3_000_000, maxFramerate: motion ? 30 : 15 },
           degradationPreference: motion ? "maintain-framerate" : "maintain-resolution",
           ...SOUND_PUBLISH,
-        }), (late) => lateShare(r, late));
-      if (!current()) { if (on) lateShare(r, pub); return; } // replaced or stopped meanwhile: that one owns the state
+        }), (late) => lateShare(r, late, before));
+      if (!current()) { if (on) lateShare(r, pub, before); return; } // replaced or stopped meanwhile: that one owns the state
       // What LiveKit actually returned decides, not what we asked for.
       local.screen = on && !!pub && pub.track?.mediaStreamTrack.readyState !== "ended";
+      claimedAudio = new Set([...audioTracks(r)].filter((track) => !before.has(track)));
       if (on && !local.screen) emit({ type: "capture", kind: "screen", problem: "failed" });
       if (local.screen && ctx) { void startNativeSound(r, ctx); ctx = null; }
     } catch (e) {
