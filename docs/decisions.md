@@ -184,5 +184,7 @@ The choice lasts one call: leaving a call turns effects off, and there are no ef
   - The sharing state is set from what LiveKit actually returned, and a share stuck in "pending" recovers without a restart.
   - Native sound capture stop/start is matched by generation, so a late stop can't end the next capture.
   - The screen share uses H.264, so macOS encodes it in hardware.
+  - One share at a time: every Share or Stop click first removes every earlier share, even one still starting, with its sound; a late result from a replaced share is unpublished, and Stop removes every screen publication.
+  - Cancelling the picker is not an error. On macOS, where a cancel and a block look the same, a soft "cancelled or blocked" hint is shown.
   - Deferred until measured: turning simulcast off, hiding your own share preview, and the overlay's decode cost.
 - **Desktop UI unit tests** use vitest and run with `task test`.
