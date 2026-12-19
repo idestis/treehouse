@@ -122,8 +122,14 @@ function screenPublications(r: Room): LocalTrackPublication[] {
 async function dropScreenShares(r: Room) {
   stopScreenSound();
   clearPendingShare(r);
-  await Promise.all(screenPublications(r).map((p) => r.localParticipant.unpublishTrack(p.track as NonNullable<typeof p.track>).catch(() => {})));
+  const pubs = screenPublications(r);
+  pubs.forEach((p) => markRemoved(p.track));
+  await Promise.all(pubs.map((p) => r.localParticipant.unpublishTrack(p.track as NonNullable<typeof p.track>).catch(() => {})));
 }
+
+/** Tracks we unpublish ourselves (a replaced or cancelled share): their "unpublished" event must not end the current share. */
+const removedByUs = new WeakSet<object>();
+const markRemoved = (track: unknown) => { if (track && typeof track === "object") removedByUs.add(track); };
 
 /** The screen-sound tracks published right now. */
 function audioTracks(r: Room): Set<unknown> {
@@ -138,11 +144,12 @@ let claimedAudio = new Set<unknown>();
  * Its sound is whatever sound is published now that was not there when its attempt began (`before`)
  * and that the current share has not claimed. Never found by source alone: that would hit the newer share's sound.
  */
-function lateShare(r: Room, pub: { track?: unknown } | undefined, before: Set<unknown>) {
+function lateShare(r: Room, pub: { track?: unknown } | undefined, before: Set<unknown>, webSoundPossible: boolean) {
   const lp = r.localParticipant;
-  const unpublish = (track: unknown) => { if (track) void lp.unpublishTrack(track as NonNullable<LocalTrackPublication["track"]>).catch(() => {}); };
+  const unpublish = (track: unknown) => { markRemoved(track); if (track) void lp.unpublishTrack(track as NonNullable<LocalTrackPublication["track"]>).catch(() => {}); };
   unpublish(pub?.track);
-  for (const track of audioTracks(r)) if (!before.has(track) && !claimedAudio.has(track)) unpublish(track);
+  // Only the web sound (Windows) came with the share; the macOS native sound is managed by soundGen.
+  if (webSoundPossible) for (const track of audioTracks(r)) if (!before.has(track) && !claimedAudio.has(track)) unpublish(track);
 }
 
 /**
@@ -374,11 +381,11 @@ export const call = {
           screenShareEncoding: { maxBitrate: motion ? 4_500_000 : 3_000_000, maxFramerate: motion ? 30 : 15 },
           degradationPreference: motion ? "maintain-framerate" : "maintain-resolution",
           ...SOUND_PUBLISH,
-        }), (late) => lateShare(r, late, before));
-      if (!current()) { if (on) lateShare(r, pub, before); return; } // replaced or stopped meanwhile: that one owns the state
+        }), (late) => lateShare(r, late, before, !nativeScreenSound));
+      if (!current()) { if (on) lateShare(r, pub, before, !nativeScreenSound); return; } // replaced or stopped meanwhile: that one owns the state
       // What LiveKit actually returned decides, not what we asked for.
       local.screen = on && !!pub && pub.track?.mediaStreamTrack.readyState !== "ended";
-      claimedAudio = new Set([...audioTracks(r)].filter((track) => !before.has(track)));
+      if (local.screen) claimedAudio = new Set([...audioTracks(r)].filter((track) => !before.has(track)));
       if (on && !local.screen) emit({ type: "capture", kind: "screen", problem: "failed" });
       if (local.screen && ctx) { void startNativeSound(r, ctx); ctx = null; }
     } catch (e) {
@@ -536,6 +543,7 @@ async function startNativeSound(r: Room, ctx: AudioContext) {
     screenSound = sound;
     await r.localParticipant.publishTrack(sound.track,
       { source: Track.Source.ScreenShareAudio, name: "screen-audio", forceStereo: true, ...SOUND_PUBLISH });
+    claimedAudio.add(sound.track);
     if (!current()) unpublishScreenSound(r);
   } catch (e) {
     if (screenSound === sound) stopScreenSound();
@@ -698,7 +706,7 @@ function wire(r: Room) {
     .on(RoomEvent.LocalTrackUnpublished, (pub: LocalTrackPublication) => {
       if (!mine()) return;
       // "Stop sharing" from the system bar ends the share without going through us.
-      if (pub.source === Track.Source.ScreenShare) {
+      if (pub.source === Track.Source.ScreenShare && !(pub.track && removedByUs.has(pub.track))) {
         // The picture ended: its sound goes with it (a live track is only being republished).
         if (pub.track?.mediaStreamTrack.readyState !== "live") { stopScreenSound(); unpublishScreenSound(r); }
         if (local.screen) { local.screen = false; emit({ type: "local" }); report(); }
