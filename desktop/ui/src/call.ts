@@ -541,9 +541,10 @@ async function startNativeSound(r: Room, ctx: AudioContext) {
     });
     if (!current()) { sound.stop(); return; }
     screenSound = sound;
-    await r.localParticipant.publishTrack(sound.track,
+    const pub = await r.localParticipant.publishTrack(sound.track,
       { source: Track.Source.ScreenShareAudio, name: "screen-audio", forceStereo: true, ...SOUND_PUBLISH });
-    claimedAudio.add(sound.track);
+    // audioTracks() lists LiveKit's wrapped tracks, so claim the publication's, not the raw MediaStreamTrack.
+    if (current() && pub?.track) claimedAudio.add(pub.track);
     if (!current()) unpublishScreenSound(r);
   } catch (e) {
     if (screenSound === sound) stopScreenSound();
