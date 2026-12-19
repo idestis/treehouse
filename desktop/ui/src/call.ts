@@ -55,6 +55,8 @@ const listeners = new Set<(e: CallEvent) => void>();
 /** The computer's sound captured natively for the screen share (macOS app). */
 let screenSound: ScreenSound | null = null;
 let soundGen = 0;
+/** Bumped by every Share or Stop click: only the latest attempt may change the state. */
+let shareGen = 0;
 /** Turned off when this Mac turns out not to support it (older than macOS 13). */
 let nativeSoundWorks = nativeScreenSound;
 
@@ -90,7 +92,7 @@ function clearPendingShare(r: Room) {
   (r.localParticipant as unknown as { pendingPublishing?: Set<string> }).pendingPublishing?.delete(Track.Source.ScreenShare);
 }
 
-async function withTimeout<T extends { track?: unknown } | undefined>(r: Room, p: Promise<T>): Promise<T> {
+async function withTimeout<T>(r: Room, p: Promise<T>, late: (result: T) => void): Promise<T> {
   let timer = 0;
   let timedOut = false;
   const stuck = new Promise<never>((_, reject) => {
@@ -101,11 +103,36 @@ async function withTimeout<T extends { track?: unknown } | undefined>(r: Room, p
     }, SHARE_TIMEOUT_MS);
   });
   // If it settles after we gave up, don't leave a share running that nobody knows about.
-  p.then((pub) => {
-    const track = pub?.track;
-    if (timedOut && track) void r.localParticipant.unpublishTrack(track as Parameters<typeof r.localParticipant.unpublishTrack>[0]).catch(() => {});
-  }, () => {});
+  p.then((result) => { if (timedOut) late(result); }, () => {});
   try { return await Promise.race([p, stuck]); } finally { clearTimeout(timer); }
+}
+
+/** Every share we have published (picture and sound): there is at most one, but never trust that. */
+function screenPublications(r: Room): LocalTrackPublication[] {
+  const lp = r.localParticipant;
+  const all = [...(lp.trackPublications?.values() ?? [])] as LocalTrackPublication[];
+  for (const s of [Track.Source.ScreenShare, Track.Source.ScreenShareAudio]) {
+    const pub = lp.getTrackPublication(s);
+    if (pub && !all.includes(pub)) all.push(pub);
+  }
+  return all.filter((p) => p.track && (p.source === Track.Source.ScreenShare || p.source === Track.Source.ScreenShareAudio));
+}
+
+/** Stop and unpublish whatever we are sharing: picture, sound, native sound, LiveKit's pending mark. */
+async function dropScreenShares(r: Room) {
+  stopScreenSound();
+  clearPendingShare(r);
+  await Promise.all(screenPublications(r).map((p) => r.localParticipant.unpublishTrack(p.track as NonNullable<typeof p.track>).catch(() => {})));
+}
+
+/** A share that finished after it was cancelled or replaced: take it down, without touching the newer one. */
+function lateShare(r: Room, pub: { track?: unknown } | undefined) {
+  const lp = r.localParticipant;
+  const unpublish = (track: unknown) => { if (track) void lp.unpublishTrack(track as NonNullable<LocalTrackPublication["track"]>).catch(() => {}); };
+  unpublish(pub?.track);
+  // The Windows sound came with it, unless a newer share has already published its own picture.
+  const current = lp.getTrackPublication(Track.Source.ScreenShare);
+  if (!current?.track || current.track === pub?.track) unpublish(lp.getTrackPublication(Track.Source.ScreenShareAudio)?.track);
 }
 
 /**
@@ -211,7 +238,7 @@ export const call = {
   /** Join a voice room. Throws an ApiError-shaped object whose message can be shown as-is. */
   async join(id: number): Promise<void> {
     if (roomId === id && status !== "idle") return;
-    boostReady(); // inside the click, so the web view lets the volume-boost audio run
+    if (savedBoost()) boostReady(); // inside the click, so the web view lets the volume-boost audio run
     if (room) await call.leave();
     roomId = id;
     status = "connecting";
@@ -305,7 +332,8 @@ export const call = {
       return;
     }
     const r = room;
-    if (on) clearPendingShare(r); // a share stuck "pending" must not make this click wait
+    // One share at a time: each click cancels the one before it, whatever state it is in.
+    const gen = ++shareGen;
     const withSound = on && prefs.screenSound(prefs.screenMode) && call.screenSoundAvailable;
     // macOS app: the sound is captured natively. The audio context is made
     // now, while the click is fresh, so the web view lets it run.
@@ -313,9 +341,11 @@ export const call = {
     if (withSound && nativeScreenSound) {
       try { ctx = new AudioContext({ sampleRate: 48_000, latencyHint: "interactive" }); } catch { ctx = null; }
     }
-    if (!on) stopScreenSound();
     const webSound = withSound && !nativeScreenSound;
+    const current = () => gen === shareGen && room === r;
     try {
+      await dropScreenShares(r); // finish this before LiveKit is asked for another
+      if (!current()) return;
       // Sharp text (default): full 1080p, fewer frames, keep resolution when the network is tight.
       // Smooth motion (games): 1080p at 30 fps, drop resolution before frames.
       const motion = prefs.screenMode === "motion";
@@ -331,18 +361,21 @@ export const call = {
           screenShareEncoding: { maxBitrate: motion ? 4_500_000 : 3_000_000, maxFramerate: motion ? 30 : 15 },
           degradationPreference: motion ? "maintain-framerate" : "maintain-resolution",
           ...SOUND_PUBLISH,
-        }));
+        }), (late) => lateShare(r, late));
+      if (!current()) { if (on) lateShare(r, pub); return; } // replaced or stopped meanwhile: that one owns the state
       // What LiveKit actually returned decides, not what we asked for.
       local.screen = on && !!pub && pub.track?.mediaStreamTrack.readyState !== "ended";
       if (on && !local.screen) emit({ type: "capture", kind: "screen", problem: "failed" });
-      if (local.screen && ctx && room === r) { void startNativeSound(r, ctx); ctx = null; }
+      if (local.screen && ctx) { void startNativeSound(r, ctx); ctx = null; }
     } catch (e) {
+      if (!current()) return;
       local.screen = false;
       if (on) stopScreenSound();
       const problem = screenProblem(e);
       if (problem) emit({ type: "capture", kind: "screen", problem });
+    } finally {
+      void ctx?.close().catch(() => {});
     }
-    void ctx?.close().catch(() => {});
     emit({ type: "local" });
     emit({ type: "tracks" });
     report();
@@ -527,6 +560,17 @@ const voices = new Map<HTMLAudioElement, Voice>();
 let boostCtx: AudioContext | null = null;
 let boostWake = false;
 
+/** Someone is saved above 100%: only then is the boost audio context worth making. */
+function savedBoost(): boolean {
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i) ?? "";
+      if (k.startsWith("treehouse.memberVolume.") && prefs.memberVolume(Number(k.slice(23))) > 100) return true;
+    }
+  } catch { /* preference only */ }
+  return false;
+}
+
 /**
  * The shared boost context, only once it is "running". A context made outside a click
  * starts suspended and would play nothing, so until then nobody is routed into it: the
@@ -669,7 +713,7 @@ function wire(r: Room) {
     })
     .on(RoomEvent.AudioPlaybackStatusChanged, () => {
       // Sound was blocked until a click; the next click anywhere turns it on.
-      if (mine() && !r.canPlaybackAudio) addEventListener("pointerdown", () => { void r.startAudio().catch(() => {}); boostReady(); }, { once: true });
+      if (mine() && !r.canPlaybackAudio) addEventListener("pointerdown", () => { void r.startAudio().catch(() => {}); if (boostCtx || savedBoost()) boostReady(); }, { once: true });
     })
     .on(RoomEvent.MediaDevicesError, (e: Error) => {
       if (mine()) emit({ type: "capture", kind: "microphone", problem: captureProblem(e) });
@@ -752,6 +796,8 @@ async function teardown() {
   look = NO_LOOK; // effects last one call
   audioSink.replaceChildren();
   voices.clear();
+  void boostCtx?.close().catch(() => {}); // the next call routes again, in a fresh context
+  boostCtx = null;
   emit({ type: "status" });
   emit({ type: "tracks" });
   if (r) await r.disconnect().catch(() => {});
