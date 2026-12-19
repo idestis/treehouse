@@ -5,12 +5,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 type Handler = (...a: unknown[]) => void;
 interface FakeTrack { kind: string; source: string; attach: () => HTMLAudioElement; detach: () => HTMLAudioElement[]; mediaStreamTrack: { readyState: string } }
+interface LocalPub { source: string; track: { id?: string; mediaStreamTrack: { readyState: string } } | undefined }
+interface ShareResult extends LocalPub { audioPub?: LocalPub }
 interface FakePub { source: string; kind: string; track: FakeTrack | undefined; isMuted: boolean; isSubscribed: boolean }
 
 let gainNodes: { gain: { value: number } }[] = [];
 let contexts = 0;
 let elementSources = 0;
 let markWhenAsked: boolean[] = [];
+let timeline: string[] = [];
 let ctxState = "running";
 let resumeWorks = true;
 let lastRoom: FakeRoom;
@@ -24,15 +27,26 @@ class FakeRoom {
   canPlaybackAudio = true;
   localParticipant = {
     identity: "1", isLocal: true, isMicrophoneEnabled: true, isCameraEnabled: false, isScreenShareEnabled: false,
-    getTrackPublication: vi.fn((): FakePub | undefined => undefined),
+    // What this room has published (screen shares are added when LiveKit's call resolves, like the real one).
+    pubs: [] as LocalPub[],
+    get trackPublications() { return new Map(this.pubs.map((p, i) => [String(i), p])); },
+    getTrackPublication(source: string): LocalPub | undefined { return this.pubs.find((p) => p.source === source); },
     publishTrack: vi.fn(async () => ({})),
-    unpublishTrack: vi.fn(async () => ({})),
+    unpublishTrack: vi.fn(async (track: { id?: string }) => {
+      timeline.push("unpub:" + track.id);
+      lastRoom.localParticipant.pubs = lastRoom.localParticipant.pubs.filter((p) => p.track !== track);
+    }),
     setCameraEnabled: vi.fn(async () => undefined),
     // Like LiveKit: marks the source "pending" for the whole call; what the mark was when asked is recorded.
     setScreenShareEnabled: (...a: unknown[]) => {
       markWhenAsked.push(this.localParticipant.pendingPublishing.has("screen_share"));
+      timeline.push("ask:" + a[0]);
       this.localParticipant.pendingPublishing.add("screen_share");
       const r = setScreenShareEnabled(...a) as Promise<unknown>;
+      void r?.then?.((v) => {
+        const res = v as ShareResult | undefined;
+        if (res?.track) this.localParticipant.pubs.push(res, ...(res.audioPub ? [res.audioPub] : []));
+      }, () => {});
       void r?.then?.(() => this.localParticipant.pendingPublishing.delete("screen_share"), () => this.localParticipant.pendingPublishing.delete("screen_share"));
       return r;
     },
@@ -121,6 +135,14 @@ async function load(opts: { native?: boolean } = {}) {
   return { ...mod, events };
 }
 
+/** A finished share: the picture, plus the Windows web sound when asked. LiveKit publishes both before it answers. */
+const share = (id: string, withAudio = false): ShareResult => ({
+  source: "screen_share", track: { id, mediaStreamTrack: { readyState: "live" } },
+  audioPub: withAudio ? { source: "screen_share_audio", track: { id: id + "-audio", mediaStreamTrack: { readyState: "live" } } } : undefined,
+});
+const deferred = <T,>() => { let resolve!: (v: T) => void; const promise = new Promise<T>((r) => (resolve = r)); return { promise, resolve }; };
+const flush = () => new Promise<void>((r) => setTimeout(r, 0));
+const pubsOf = (source: string) => lastRoom.localParticipant.pubs.filter((p) => p.source === source).map((p) => p.track?.id);
 const livePub = () => ({ source: "screen_share", track: { mediaStreamTrack: { readyState: "live" } } });
 
 beforeEach(() => {
@@ -130,6 +152,7 @@ beforeEach(() => {
   contexts = 0;
   elementSources = 0;
   markWhenAsked = [];
+  timeline = [];
   ctxState = "running";
   resumeWorks = true;
   shareResults.length = 0;
@@ -281,7 +304,7 @@ describe("stuck screen share", () => {
     setScreenShareEnabled.mockReturnValueOnce(new Promise(() => {})).mockResolvedValueOnce(livePub());
     const { call } = await load();
     void call.setScreenShare(true); // stuck, never settles
-    await Promise.resolve();
+    await flush(); // LiveKit is asked once the cleanup before it has finished
     expect(lastRoom.localParticipant.pendingPublishing.has("screen_share")).toBe(true);
     await call.setScreenShare(true); // no waiting for the timeout
     expect(setScreenShareEnabled).toHaveBeenCalledTimes(2);
@@ -456,5 +479,125 @@ describe("volume boost and a suspended audio context", () => {
     await call.setDeafened(false);
     expect(gainNodes[0].gain.value).toBe(0.75);
     expect(el.muted).toBe(false);
+  });
+});
+
+// ─── one share at a time ─────────────────────────────────────────────
+
+describe("one screen share at a time", () => {
+  it("a second click while the first picker is pending: the first's late result is unpublished, the second wins, one picture left", async () => {
+    const first = deferred<ShareResult>();
+    setScreenShareEnabled.mockReturnValueOnce(first.promise).mockResolvedValueOnce(share("B", true));
+    const { call } = await load();
+    const one = call.setScreenShare(true);
+    await flush();
+    await call.setScreenShare(true);
+    expect(call.screen).toBe(true);
+    first.resolve(share("A", true)); // the picker the first click opened finally answers
+    await one;
+    await flush();
+    expect(call.screen).toBe(true);
+    expect(pubsOf("screen_share")).toEqual(["B"]);
+    expect(pubsOf("screen_share_audio")).toEqual(["B-audio"]); // the newer share's sound is kept, the old one's is gone
+    expect(timeline).toContain("unpub:A");
+  });
+
+  it("order: every old publication is unpublished before LiveKit is asked for the new share", async () => {
+    setScreenShareEnabled.mockResolvedValueOnce(share("A", true)).mockResolvedValueOnce(share("B"));
+    const { call } = await load();
+    await call.setScreenShare(true);
+    timeline.length = 0;
+    await call.setScreenShare(true);
+    const ask = timeline.indexOf("ask:true");
+    expect(ask).toBeGreaterThan(-1);
+    expect(timeline.indexOf("unpub:A")).toBeGreaterThan(-1);
+    expect(timeline.indexOf("unpub:A")).toBeLessThan(ask);
+    expect(timeline.indexOf("unpub:A-audio")).toBeGreaterThan(-1);
+    expect(timeline.indexOf("unpub:A-audio")).toBeLessThan(ask);
+    expect(pubsOf("screen_share")).toEqual(["B"]);
+    expect(pubsOf("screen_share_audio")).toEqual([]);
+  });
+
+  it("Stop with 2+ screen publications removes them all", async () => {
+    setScreenShareEnabled.mockResolvedValue(undefined);
+    const { call } = await load();
+    const lp = lastRoom.localParticipant;
+    const [a, b] = [share("A", true), share("B", true)];
+    lp.pubs.push(a, a.audioPub!, b, b.audioPub!);
+    await call.setScreenShare(false);
+    expect(lp.pubs.filter((p) => p.source.startsWith("screen_share"))).toHaveLength(0);
+    expect(call.screen).toBe(false);
+  });
+
+  it("Stop while a share is still in flight: the late result is unpublished and call.screen stays false", async () => {
+    const first = deferred<ShareResult>();
+    setScreenShareEnabled.mockReturnValueOnce(first.promise).mockResolvedValueOnce(undefined);
+    const { call } = await load();
+    const one = call.setScreenShare(true);
+    await flush();
+    await call.setScreenShare(false);
+    first.resolve(share("A", true));
+    await one;
+    await flush();
+    expect(call.screen).toBe(false);
+    expect(pubsOf("screen_share")).toEqual([]);
+    expect(pubsOf("screen_share_audio")).toEqual([]);
+  });
+
+  it("lateShare keeps a newer share's sound but drops the late one's (Windows web sound)", async () => {
+    const first = deferred<ShareResult>();
+    setScreenShareEnabled.mockReturnValueOnce(first.promise).mockResolvedValueOnce(share("B", true));
+    const { call } = await load();
+    const one = call.setScreenShare(true);
+    await flush();
+    await call.setScreenShare(true);
+    first.resolve(share("A", true));
+    await one;
+    await flush();
+    expect(timeline).toContain("unpub:A-audio");
+    expect(timeline).not.toContain("unpub:B-audio");
+    expect(pubsOf("screen_share_audio")).toEqual(["B-audio"]);
+  });
+
+  it("a rapid triple click ends with exactly one share", async () => {
+    let n = 0;
+    setScreenShareEnabled.mockImplementation(async () => share("S" + ++n, true));
+    const { call } = await load();
+    await Promise.all([call.setScreenShare(true), call.setScreenShare(true), call.setScreenShare(true)]);
+    await flush();
+    expect(call.screen).toBe(true);
+    expect(pubsOf("screen_share")).toHaveLength(1);
+    expect(pubsOf("screen_share_audio")).toHaveLength(1);
+  });
+});
+
+// ─── the boost context is only made when needed ──────────────────────
+
+describe("boost audio context lifetime", () => {
+  it("no AudioContext unless a member is boosted above 100%", async () => {
+    const { setMemberVolume } = await load();
+    const base = contexts;
+    subscribe(remote(7, ["microphone"]));
+    setMemberVolume(7, 100);
+    setMemberVolume(7, 30);
+    expect(contexts).toBe(base);
+    setMemberVolume(7, 120);
+    expect(contexts).toBe(base + 1);
+  });
+
+  it("teardown then a new call re-routes in a fresh context", async () => {
+    localStorage.setItem("treehouse.memberVolume.7", "150");
+    const { call } = await load();
+    const p = remote(7, ["microphone"]);
+    subscribe(p);
+    expect(gainNodes.map((g) => g.gain.value)).toEqual([1.5]);
+    const first = contexts;
+    await call.leave();
+    gainNodes = [];
+    await call.join(6);
+    subscribe(remote(7, ["microphone"]));
+    expect(contexts).toBe(first + 1);
+    expect(gainNodes.map((g) => g.gain.value)).toEqual([1.5]);
+    expect(elementSources).toBe(2);
   });
 });
